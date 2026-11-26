@@ -248,8 +248,9 @@ func (a *App) repoReviews(ctx context.Context, tok string, b botMatcher, repo st
 		comment("rc:", c, c.PullURL)
 	}
 	for number, pr := range pulls {
-		var reviews []ghReview // ponytail: first page (100) only; page like listSince if PRs get more reviews
-		if err := a.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%s/reviews?per_page=%d", repo, number, perPage), tok, nil, &reviews); err != nil {
+		// oldest first and no since filter: read every page, the newest are last
+		reviews, err := listPages[ghReview](ctx, a, fmt.Sprintf("/repos/%s/pulls/%s/reviews", repo, number), url.Values{}, tok)
+		if err != nil {
 			return nil, err
 		}
 		for _, r := range reviews {
@@ -290,9 +291,15 @@ func lastSegment(u string) string { return u[strings.LastIndex(u, "/")+1:] }
 
 // listSince pages through a plain JSON array list filtered by since.
 func listSince[T any](ctx context.Context, a *App, path string, since time.Time, bearer string) ([]T, error) {
+	return listPages[T](ctx, a, path, url.Values{"since": {since.UTC().Format(time.RFC3339)}}, bearer)
+}
+
+// listPages pages through a plain JSON array list with query q until a short page.
+func listPages[T any](ctx context.Context, a *App, path string, q url.Values, bearer string) ([]T, error) {
 	var all []T
 	for page := 1; ; page++ {
-		q := url.Values{"since": {since.UTC().Format(time.RFC3339)}, "per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}
+		q.Set("per_page", strconv.Itoa(perPage))
+		q.Set("page", strconv.Itoa(page))
 		var items []T
 		if err := a.do(ctx, http.MethodGet, path+"?"+q.Encode(), bearer, nil, &items); err != nil {
 			return nil, err

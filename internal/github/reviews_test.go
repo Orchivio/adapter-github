@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +17,7 @@ import (
 
 // reviewStub fakes one repo: pulls is the JSON array of GET /pulls (open, updated desc),
 // issueComments and reviewComments the two comment lists, reviews maps PR numbers to their
-// review list. failComments makes the first issue comment listing answer 500. It records
+// review list (key "<n>/page<k>" for page k > 1). failComments makes the first issue comment listing answer 500. It records
 // the since parameters of the comment lists and the PRs whose reviews were read.
 type reviewStub struct {
 	repo                                 string
@@ -77,7 +78,11 @@ func (s *reviewStub) register(t *testing.T, mux *http.ServeMux) {
 		s.mu.Lock()
 		s.reviewsRead = append(s.reviewsRead, r.PathValue("n"))
 		s.mu.Unlock()
-		if body, ok := s.reviews[r.PathValue("n")]; ok {
+		key := r.PathValue("n")
+		if p := r.URL.Query().Get("page"); p != "" && p != "1" {
+			key += "/page" + p
+		}
+		if body, ok := s.reviews[key]; ok {
 			io.WriteString(w, body)
 			return
 		}
@@ -181,6 +186,29 @@ func TestStreamEmitsReviewOnlyPR(t *testing.T) {
 
 	if len(got) != 1 || got[0].ID != "rv:3" || got[0].Branch != "orchivio/x" || got[0].Body != "summary only" {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestStreamPagesThroughReviews(t *testing.T) {
+	old := make([]string, perPage)
+	for i := range old {
+		old[i] = `{"id":` + strconv.Itoa(1000+i) + `,"body":"old","state":"COMMENTED","user":` + alice + `,"submitted_at":` + oldStamp + `}`
+	}
+	stub := &reviewStub{
+		pulls:          orchivioPR5,
+		issueComments:  `[]`,
+		reviewComments: `[]`,
+		reviews: map[string]string{
+			"5":       "[" + strings.Join(old, ",") + "]",
+			"5/page2": `[{"id":3,"body":"newest","state":"COMMENTED","user":` + alice + `,"submitted_at":` + recentStamp + `}]`,
+		},
+	}
+	app, _ := newTestApp(t, stub.handler(t))
+
+	got := stream(t, app, 0)
+
+	if len(got) != 1 || got[0].ID != "rv:3" || got[0].Body != "newest" {
+		t.Fatalf("got %+v, want only the review on page 2", got)
 	}
 }
 
