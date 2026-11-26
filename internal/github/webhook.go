@@ -57,14 +57,10 @@ func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int
 	var cid int64
 	var user ghUser
 	var text string
+	issueComment := false
 	switch {
 	case event == "issue_comment" && p.Action == "created" && p.Issue.PullRequest != nil:
-		pr, err := a.webhookPull(ctx, id, repo, p.Issue.Number)
-		if err != nil {
-			return id, nil, err
-		}
-		p.PullRequest = &pr
-		prefix, cid, user, text = "ic:", p.Comment.ID, p.Comment.User, p.Comment.Body
+		prefix, cid, user, text, issueComment = "ic:", p.Comment.ID, p.Comment.User, p.Comment.Body, true
 	case event == "pull_request_review_comment" && p.Action == "created":
 		prefix, cid, user, text = "rc:", p.Comment.ID, p.Comment.User, p.Comment.Body
 	case event == "pull_request_review" && p.Action == "submitted" && !strings.EqualFold(p.Review.State, reviewPending) && p.Review.Body != "":
@@ -72,25 +68,34 @@ func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int
 	default:
 		return id, nil, nil
 	}
-	if p.PullRequest == nil || p.PullRequest.State != "open" || !tracked(*p.PullRequest, repo) {
-		return id, nil, nil
-	}
 	b := a.newBotMatcher(ctx)
 	if b.mention == nil {
 		return id, nil, errors.New("GitHub API: app slug unavailable")
 	}
-	if b.isOwn(user) {
+	if b.isOwn(user) { // before any PR fetch: our own comments cost no API call
+		return id, nil, nil
+	}
+	if issueComment {
+		pr, err := a.webhookPull(ctx, id, repo, p.Issue.Number)
+		if err != nil {
+			return id, nil, err
+		}
+		p.PullRequest = &pr
+	}
+	if p.PullRequest == nil || p.PullRequest.State != "open" || !tracked(*p.PullRequest, repo) {
 		return id, nil, nil
 	}
 	return id, []ReviewEvent{b.event(prefix, cid, repo, *p.PullRequest, user, text, a.now())}, nil
 }
 
-// webhookPull reads the PR an issue_comment belongs to: its payload lacks the head branch.
+// webhookPull reads the PR an issue_comment belongs to (its payload lacks the head branch)
+// with a read-only token scoped to that one repo.
 func (a *App) webhookPull(ctx context.Context, installation int64, repo string, number int64) (ghPull, error) {
-	if _, _, err := parseRepos([]string{repo}); err != nil {
+	_, names, err := parseRepos([]string{repo})
+	if err != nil {
 		return ghPull{}, err
 	}
-	tok, _, err := a.accessToken(ctx, installation, map[string]any{"permissions": reviewPerms})
+	tok, _, err := a.accessToken(ctx, installation, map[string]any{"repositories": names, "permissions": reviewPerms})
 	if err != nil {
 		return ghPull{}, err
 	}

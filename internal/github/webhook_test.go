@@ -2,9 +2,12 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -18,17 +21,38 @@ func reviewCommentHook(pr, user string) []byte {
 		`,"comment":{"id":2,"body":"rename this @orchivio","user":` + user + `}}`)
 }
 
+// webhookStub records PR fetches and the body of each token mint.
+type webhookStub struct {
+	pullFetches atomic.Int32
+	mu          sync.Mutex
+	mintBodies  []string
+}
+
 func webhookApp(t *testing.T) *App {
+	app, _ := webhookAppStub(t)
+	return app
+}
+
+func webhookAppStub(t *testing.T) (*App, *webhookStub) {
+	stub := &webhookStub{}
 	mux := http.NewServeMux()
-	tokenRoutes(mux)
+	mux.HandleFunc("POST /app/installations/77/access_tokens", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		stub.mu.Lock()
+		stub.mintBodies = append(stub.mintBodies, string(b))
+		stub.mu.Unlock()
+		io.WriteString(w, `{"token":"ghs_read","expires_at":"2026-01-02T04:04:05Z"}`)
+	})
+	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"slug":"orchivio"}`) })
 	mux.HandleFunc("GET /repos/acme/a/pulls/5", func(w http.ResponseWriter, r *http.Request) {
+		stub.pullFetches.Add(1)
 		if r.Header.Get("Authorization") != "Bearer ghs_read" {
 			t.Errorf("bad auth %q", r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, hookPull("orchivio/x", "acme/a", "open"))
 	})
 	app, _ := newTestApp(t, mux)
-	return app
+	return app, stub
 }
 
 func TestGitHubWebhookReturnsInstallationID(t *testing.T) {
@@ -73,5 +97,32 @@ func TestGitHubWebhookSkipsForkAndOwn(t *testing.T) {
 		if err != nil || id != 77 || len(got) != 0 {
 			t.Errorf("%s: id=%d got=%+v err=%v", name, id, got, err)
 		}
+	}
+}
+
+func issueCommentHook(user string) []byte {
+	return []byte(`{"action":"created","installation":{"id":77},"repository":{"full_name":"acme/a"},"issue":{"number":5,"pull_request":{}},"comment":{"id":1,"body":"fix","user":` + user + `}}`)
+}
+
+func TestGitHubWebhookOwnIssueCommentSkipsPullFetch(t *testing.T) {
+	app, stub := webhookAppStub(t)
+	_, got, err := app.WebhookEvents(context.Background(), "issue_comment", issueCommentHook(botUser))
+	if err != nil || len(got) != 0 || stub.pullFetches.Load() != 0 || len(stub.mintBodies) != 0 {
+		t.Fatalf("got=%+v err=%v fetches=%d mints=%v", got, err, stub.pullFetches.Load(), stub.mintBodies)
+	}
+}
+
+func TestGitHubWebhookPullTokenIsRepoScoped(t *testing.T) {
+	app, stub := webhookAppStub(t)
+	if _, got, err := app.WebhookEvents(context.Background(), "issue_comment", issueCommentHook(alice)); err != nil || len(got) != 1 {
+		t.Fatalf("got=%+v err=%v", got, err)
+	}
+	var mint struct {
+		Repositories []string          `json:"repositories"`
+		Permissions  map[string]string `json:"permissions"`
+	}
+	if len(stub.mintBodies) != 1 || json.Unmarshal([]byte(stub.mintBodies[0]), &mint) != nil ||
+		!slices.Equal(mint.Repositories, []string{"a"}) || mint.Permissions["pull_requests"] != "read" {
+		t.Fatalf("mints=%v", stub.mintBodies)
 	}
 }
