@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -281,5 +284,55 @@ func TestStreamEventsValidatesAndMapsErrors(t *testing.T) {
 	err = New(&fakeHost{err: fmt.Errorf("x: %w", github.ErrInvalidInput)}, "").StreamEvents(&pluginv1.StreamCodeHostEventsRequest{Repos: []string{"bad"}, Credentials: acmeCreds}, st)
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("bad repo: %v", err)
+	}
+}
+
+func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte) (int64, []github.ReviewEvent, error) {
+	f.called = true
+	return 77, []github.ReviewEvent{{ID: "rc:2", Repo: "acme/a", Branch: "orchivio/x", PRURL: "https://github.com/acme/a/pull/5", ActorID: 11, Login: "alice", Body: "hi"}}, f.err
+}
+
+func hubSign(secret string, body []byte) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write(body)
+	return "sha256=" + hex.EncodeToString(m.Sum(nil))
+}
+
+func TestGitHubWebhookSignature(t *testing.T) {
+	body := []byte(`{"installation":{"id":77}}`)
+	req := func(sig string) *pluginv1.HandleWebhookRequest {
+		return &pluginv1.HandleWebhookRequest{Body: body, Headers: map[string]string{"x-github-event": "pull_request_review_comment", "x-hub-signature-256": sig}}
+	}
+	f := &fakeHost{}
+	s := New(f, "")
+	s.WebhookSecret = "whsec"
+	resp, err := s.HandleWebhook(context.Background(), req(hubSign("whsec", body)))
+	if err != nil || resp.GetExternalId() != "77" || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "rc:2" {
+		t.Fatalf("valid: %v %v", resp, err)
+	}
+	for _, sig := range []string{"", "sha256=zz", hubSign("other", body), strings.TrimPrefix(hubSign("whsec", body), "sha256=")} {
+		f.called = false
+		_, err := s.HandleWebhook(context.Background(), req(sig))
+		if status.Code(err) != codes.Unauthenticated || strings.Contains(err.Error(), "whsec") || f.called {
+			t.Errorf("sig %q: err=%v called=%v", sig, err, f.called)
+		}
+	}
+	caps, _ := s.GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
+	if !caps.GetSupportsWebhooks() {
+		t.Fatal("caps without webhooks despite secret")
+	}
+	_, err = New(f, "").HandleWebhook(context.Background(), req(hubSign("", body)))
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("no secret: %v", err)
+	}
+}
+
+func TestPollIntervalOverride(t *testing.T) {
+	s := New(&fakeHost{}, "")
+	if got := s.pollInterval(&pluginv1.StreamCodeHostEventsRequest{PollIntervalSeconds: 300}); got != 300*time.Second {
+		t.Fatalf("override = %v", got)
+	}
+	if got := s.pollInterval(&pluginv1.StreamCodeHostEventsRequest{}); got != DefaultPollInterval {
+		t.Fatalf("default = %v", got)
 	}
 }

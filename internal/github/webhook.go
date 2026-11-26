@@ -1,0 +1,100 @@
+package github
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+const signaturePrefix = "sha256="
+
+// ValidSignature checks X-Hub-Signature-256 ("sha256=<hex HMAC-SHA256 of body>") in constant time.
+func ValidSignature(secret, header string, body []byte) bool {
+	hexSig, ok := strings.CutPrefix(header, signaturePrefix)
+	got, err := hex.DecodeString(hexSig)
+	if secret == "" || !ok || err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+type hookPayload struct {
+	Action       string `json:"action"`
+	Installation struct {
+		ID int64 `json:"id"`
+	} `json:"installation"`
+	Repository struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	Issue struct {
+		Number      int64     `json:"number"`
+		PullRequest *struct{} `json:"pull_request"` // set when the issue is a PR
+	} `json:"issue"`
+	PullRequest *ghPull   `json:"pull_request"`
+	Comment     ghComment `json:"comment"`
+	Review      ghReview  `json:"review"`
+}
+
+// WebhookEvents turns a verified App webhook into the ReviewEvents polling would emit for
+// it (same ids, same filters: open orchivio/ PR in the repo itself, not the App's own,
+// reviews only submitted with text) and returns the installation id it belongs to.
+// Other events and actions yield no events.
+func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int64, []ReviewEvent, error) {
+	var p hookPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		return 0, nil, fmt.Errorf("%w: webhook body is not JSON", ErrInvalidInput)
+	}
+	id, repo := p.Installation.ID, p.Repository.FullName
+	var prefix string
+	var cid int64
+	var user ghUser
+	var text string
+	switch {
+	case event == "issue_comment" && p.Action == "created" && p.Issue.PullRequest != nil:
+		pr, err := a.webhookPull(ctx, id, repo, p.Issue.Number)
+		if err != nil {
+			return id, nil, err
+		}
+		p.PullRequest = &pr
+		prefix, cid, user, text = "ic:", p.Comment.ID, p.Comment.User, p.Comment.Body
+	case event == "pull_request_review_comment" && p.Action == "created":
+		prefix, cid, user, text = "rc:", p.Comment.ID, p.Comment.User, p.Comment.Body
+	case event == "pull_request_review" && p.Action == "submitted" && !strings.EqualFold(p.Review.State, reviewPending) && p.Review.Body != "":
+		prefix, cid, user, text = "rv:", p.Review.ID, p.Review.User, p.Review.Body
+	default:
+		return id, nil, nil
+	}
+	if p.PullRequest == nil || p.PullRequest.State != "open" || !tracked(*p.PullRequest, repo) {
+		return id, nil, nil
+	}
+	b := a.newBotMatcher(ctx)
+	if b.mention == nil {
+		return id, nil, errors.New("GitHub API: app slug unavailable")
+	}
+	if b.isOwn(user) {
+		return id, nil, nil
+	}
+	return id, []ReviewEvent{b.event(prefix, cid, repo, *p.PullRequest, user, text, a.now())}, nil
+}
+
+// webhookPull reads the PR an issue_comment belongs to: its payload lacks the head branch.
+func (a *App) webhookPull(ctx context.Context, installation int64, repo string, number int64) (ghPull, error) {
+	if _, _, err := parseRepos([]string{repo}); err != nil {
+		return ghPull{}, err
+	}
+	tok, _, err := a.accessToken(ctx, installation, map[string]any{"permissions": reviewPerms})
+	if err != nil {
+		return ghPull{}, err
+	}
+	var pr ghPull
+	err = a.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), tok, nil, &pr)
+	return pr, err
+}

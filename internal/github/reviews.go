@@ -65,6 +65,7 @@ type ghPull struct {
 	HTMLURL   string    `json:"html_url"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Number    int64     `json:"number"`
+	State     string    `json:"state"`
 	Head      struct {
 		Ref  string `json:"ref"`
 		Repo struct {
@@ -139,6 +140,12 @@ func (a *App) newBotMatcher(ctx context.Context) botMatcher {
 // isOwn reports whether u is this App's bot user.
 func (b botMatcher) isOwn(u ghUser) bool {
 	return u.Type == "Bot" && strings.EqualFold(u.Login, b.slug+"[bot]")
+}
+
+// event builds the ReviewEvent polling and webhooks share; id is the dedup key.
+func (b botMatcher) event(prefix string, id int64, repo string, pr ghPull, u ghUser, body string, updated time.Time) ReviewEvent {
+	return ReviewEvent{ID: prefix + strconv.FormatInt(id, 10), Repo: repo, Branch: pr.Head.Ref, PRURL: pr.HTMLURL,
+		ActorID: u.ID, Login: u.Login, Body: body, MentionsBot: b.mention.MatchString(body), Updated: updated}
 }
 
 // prune forgets ids updated before the oldest window; they cannot be listed again unedited.
@@ -227,11 +234,9 @@ func (a *App) repoReviews(ctx context.Context, tok string, b botMatcher, repo st
 	}
 	var out []ReviewEvent
 	add := func(prefix string, id int64, pr ghPull, u ghUser, body string, updated time.Time) {
-		if b.isOwn(u) {
-			return
+		if !b.isOwn(u) {
+			out = append(out, b.event(prefix, id, repo, pr, u, body, updated))
 		}
-		out = append(out, ReviewEvent{ID: prefix + strconv.FormatInt(id, 10), Repo: repo, Branch: pr.Head.Ref, PRURL: pr.HTMLURL,
-			ActorID: u.ID, Login: u.Login, Body: body, MentionsBot: b.mention.MatchString(body), Updated: updated})
 	}
 	comment := func(prefix string, c ghComment, prURL string) {
 		pr, ok := pulls[lastSegment(prURL)]
@@ -277,7 +282,7 @@ func (a *App) orchivioPulls(ctx context.Context, tok, repo string, since time.Ti
 			if pr.UpdatedAt.Before(since) {
 				return out, nil
 			}
-			if strings.HasPrefix(pr.Head.Ref, branchPrefix) && strings.EqualFold(pr.Head.Repo.FullName, repo) {
+			if tracked(pr, repo) {
 				out[strconv.FormatInt(pr.Number, 10)] = pr
 			}
 		}
@@ -285,6 +290,11 @@ func (a *App) orchivioPulls(ctx context.Context, tok, repo string, since time.Ti
 			return out, nil
 		}
 	}
+}
+
+// tracked reports an orchivio/ head branch living in repo itself (fork PRs are ignored).
+func tracked(pr ghPull, repo string) bool {
+	return strings.HasPrefix(pr.Head.Ref, branchPrefix) && strings.EqualFold(pr.Head.Repo.FullName, repo)
 }
 
 func lastSegment(u string) string { return u[strings.LastIndex(u, "/")+1:] }
