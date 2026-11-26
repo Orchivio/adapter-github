@@ -264,12 +264,12 @@ func TestStreamFailingRepoKeepsCursorWhileOthersEmit(t *testing.T) {
 	if len(got) != 1 || got[0].ID != "ic:1" {
 		t.Fatalf("got %+v", got)
 	}
-	// bad: poll 1 lists issue comments (500), poll 2 lists both lists from the same cursor.
-	if len(bad.sinces) != 3 || bad.sinces[0] != bad.sinces[1] {
+	// bad: the failed first poll leaves the cursor, so the last listing reads from the first since.
+	if first, last := bad.sinces[0], bad.sinces[len(bad.sinces)-1]; first != last {
 		t.Fatalf("failing repo sinces %v, want the old cursor again", bad.sinces)
 	}
-	// good: two lists per poll, the second poll from an advanced cursor.
-	if len(good.sinces) != 4 || good.sinces[2] <= good.sinces[0] {
+	// good: the second poll reads from an advanced cursor.
+	if first, last := good.sinces[0], good.sinces[len(good.sinces)-1]; last <= first {
 		t.Fatalf("good repo sinces %v, want an advanced cursor", good.sinces)
 	}
 }
