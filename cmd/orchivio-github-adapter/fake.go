@@ -34,8 +34,10 @@ func init() {
 		_ = os.Setenv(name, value)
 	}
 	secret, body, headers := fake.Webhook()
+	appBody, appHeaders := fake.AppWebhook()
 	line, _ := json.Marshal(map[string]any{"addr": env("ORCHIVIO_GRPC_ADDR", defaultAddr), "kind": "codehost",
 		"credential": fake.Credential(), "repo": conformancefake.Repo, "expectEvent": true,
-		"webhookSecret": secret, "webhookBody": body, "webhookHeaders": headers})
+		"webhookSecret": secret, "webhookBody": body, "webhookHeaders": headers,
+		"appWebhookBody": appBody, "appWebhookHeaders": appHeaders})
 	fmt.Println(string(line))
 }

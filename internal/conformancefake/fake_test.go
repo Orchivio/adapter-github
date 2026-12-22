@@ -54,11 +54,17 @@ func TestConformanceFakeRejectsUnknownRepo(t *testing.T) {
 func TestConformanceFakeSignsWebhook(t *testing.T) {
 	fake := Start()
 	t.Cleanup(fake.Close)
-	_, body, headers := fake.Webhook()
+	secret, body, headers := fake.Webhook()
+	appBody, appHeaders := fake.AppWebhook()
+	adapter := newAdapter(t, fake)
 
-	resp, err := newAdapter(t, fake).HandleWebhook(context.Background(), &pb.HandleWebhookRequest{Body: body, Headers: headers})
+	app, appErr := adapter.HandleWebhook(context.Background(), &pb.HandleWebhookRequest{Body: appBody, Headers: appHeaders})
+	if appErr != nil || app.GetExternalId() == "" {
+		t.Fatalf("app-wide HandleWebhook = %v, %v", app, appErr)
+	}
+	resp, err := adapter.HandleWebhook(context.Background(), &pb.HandleWebhookRequest{Body: body, Headers: headers, Secret: secret})
 
-	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "ic:9001" {
+	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "rc:9001" {
 		t.Fatalf("HandleWebhook = %v, %v", resp, err)
 	}
 }

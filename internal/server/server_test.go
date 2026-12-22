@@ -216,7 +216,7 @@ func TestCheckAccessWithoutCredentialsDeniesAll(t *testing.T) {
 
 func TestGetCapabilities(t *testing.T) {
 	c, _ := New(&fakeHost{}, "").GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
-	if c.ContractVersion != "plugin.v1" || c.AdapterName != "github" || !c.SupportsReviewEvents || c.SupportsThreads || c.SupportsWebhooks {
+	if c.ContractVersion != "plugin.v1" || c.AdapterName != "github" || !c.SupportsReviewEvents || c.SupportsThreads || !c.SupportsConnectionWebhooks || c.SupportsAppWebhooks {
 		t.Fatalf("%+v", c)
 	}
 }
@@ -289,7 +289,11 @@ func TestStreamEventsValidatesAndMapsErrors(t *testing.T) {
 
 func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte) (int64, []github.ReviewEvent, error) {
 	f.called = true
-	return 77, []github.ReviewEvent{{ID: "rc:2", Repo: "acme/a", Branch: "orchivio/x", PRURL: "https://github.com/acme/a/pull/5", ActorID: 11, Login: "alice", Body: "hi"}}, f.err
+	var id int64 // org/repo webhooks carry no installation
+	if strings.Contains(string(body), "installation") {
+		id = 77
+	}
+	return id, []github.ReviewEvent{{ID: "rc:2", Repo: "acme/a", Branch: "orchivio/x", PRURL: "https://github.com/acme/a/pull/5", ActorID: 11, Login: "alice", Body: "hi"}}, f.err
 }
 
 func hubSign(secret string, body []byte) string {
@@ -318,12 +322,33 @@ func TestGitHubWebhookSignature(t *testing.T) {
 		}
 	}
 	caps, _ := s.GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
-	if !caps.GetSupportsWebhooks() {
+	if !caps.GetSupportsAppWebhooks() {
 		t.Fatal("caps without webhooks despite secret")
 	}
 	_, err = New(f, "").HandleWebhook(context.Background(), req(hubSign("", body)))
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("no secret: %v", err)
+	}
+}
+
+func TestHandleWebhookConnectionSecret(t *testing.T) {
+	body := []byte(`{"repository":{"full_name":"acme/x"}}`)
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body,
+		Headers: map[string]string{"x-github-event": "pull_request_review_comment", "x-hub-signature-256": hubSign("connsec", body)}}
+	resp, err := New(&fakeHost{}, "").HandleWebhook(context.Background(), req)
+	if err != nil || resp.GetExternalId() != "" || len(resp.GetEvents()) != 1 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
+
+func TestHandleWebhookConnectionSecretWrong(t *testing.T) {
+	body := []byte(`{}`)
+	s := New(&fakeHost{}, "")
+	s.WebhookSecret = "whsec"
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body,
+		Headers: map[string]string{"x-hub-signature-256": hubSign("whsec", body)}}
+	if _, err := s.HandleWebhook(context.Background(), req); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("err = %v", err)
 	}
 }
 

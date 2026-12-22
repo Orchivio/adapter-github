@@ -50,7 +50,7 @@ func New(host Host, cloneBase string) *Server {
 }
 
 func (s *Server) GetCapabilities(context.Context, *pluginv1.GetCapabilitiesRequest) (*pluginv1.Capabilities, error) {
-	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "github", SupportsReviewEvents: true, SupportsWebhooks: s.WebhookSecret != ""}, nil
+	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "github", SupportsReviewEvents: true, SupportsConnectionWebhooks: true, SupportsAppWebhooks: s.WebhookSecret != ""}, nil
 }
 
 func (s *Server) IssueRepoCredentials(ctx context.Context, req *pluginv1.IssueRepoCredentialsRequest) (*pluginv1.RepoCredentials, error) {
@@ -112,14 +112,18 @@ func toEvent(e github.ReviewEvent) *pluginv1.CodeHostEvent {
 	}
 }
 
-// HandleWebhook verifies an App-wide webhook with the App's secret (credential and secret
-// in the request stay empty) and returns its events with the installation id as external_id;
-// the orchestrator maps that to the connection.
+// HandleWebhook verifies a webhook with the request's per-connection secret, or else the
+// App's secret, and returns its events. App-wide deliveries carry the installation id as
+// external_id for the orchestrator to map to the connection; org/repo webhooks have none.
 func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookRequest) (*pluginv1.CodeHostWebhookResponse, error) {
-	if s.WebhookSecret == "" {
+	secret := req.GetSecret()
+	if secret == "" {
+		secret = s.WebhookSecret
+	}
+	if secret == "" {
 		return nil, status.Error(codes.FailedPrecondition, "webhooks not configured (GITHUB_WEBHOOK_SECRET_REF unset)")
 	}
-	if !github.ValidSignature(s.WebhookSecret, req.GetHeaders()["x-hub-signature-256"], req.GetBody()) {
+	if !github.ValidSignature(secret, req.GetHeaders()["x-hub-signature-256"], req.GetBody()) {
 		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
 	}
 	id, events, err := s.host.WebhookEvents(ctx, req.GetHeaders()["x-github-event"], req.GetBody())

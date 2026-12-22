@@ -25,13 +25,15 @@ import (
 )
 
 const (
-	AppID             = 1
-	Repo              = "acme/app"
-	WebhookSecret     = "conformance-webhook-secret"
-	installationID    = 4242
-	installationToken = "conformance-installation-token"
-	commentID         = 9001
-	prNumber          = "1"
+	AppID         = 1
+	Repo          = "acme/app"
+	WebhookSecret = "conformance-webhook-secret"
+	// ConnectionWebhookSecret signs the per-connection webhook (the app secret signs the app-wide one).
+	ConnectionWebhookSecret = "conformance-connection-secret"
+	installationID          = 4242
+	installationToken       = "conformance-installation-token"
+	commentID               = 9001
+	prNumber                = "1"
 )
 
 // Fake is the running stand-in; URL is the API base URL and PrivateKey the
@@ -72,15 +74,34 @@ func (f *Fake) Credential() []byte {
 	return data
 }
 
-// Webhook returns an issue_comment webhook for the pull request, signed with WebhookSecret.
-func (f *Fake) Webhook() (secret string, body []byte, headers map[string]string) {
-	body, _ = json.Marshal(map[string]any{"action": "created",
-		"installation": map[string]any{"id": installationID}, "repository": map[string]string{"full_name": Repo},
-		"issue":   map[string]any{"number": 1, "pull_request": map[string]any{}},
-		"comment": comment(time.Now())})
-	mac := hmac.New(sha256.New, []byte(WebhookSecret))
+// webhook builds a signed comment webhook. The app-wide one is an issue_comment with the
+// installation; the per-connection one has no installation and so, to need no token, is a
+// pull_request_review_comment that embeds its pull request.
+func (f *Fake) webhook(secret string, withInstallation bool) (body []byte, headers map[string]string) {
+	event := "pull_request_review_comment"
+	payload := map[string]any{"action": "created", "repository": map[string]string{"full_name": Repo},
+		"pull_request": f.pull(), "comment": comment(time.Now())}
+	if withInstallation {
+		event = "issue_comment"
+		payload = map[string]any{"action": "created", "repository": map[string]string{"full_name": Repo},
+			"installation": map[string]any{"id": installationID},
+			"issue":        map[string]any{"number": 1, "pull_request": map[string]any{}}, "comment": comment(time.Now())}
+	}
+	body, _ = json.Marshal(payload)
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
-	return WebhookSecret, body, map[string]string{"x-github-event": "issue_comment", "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
+	return body, map[string]string{"x-github-event": event, "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
+}
+
+// Webhook returns a per-connection issue_comment webhook (no installation field), signed with ConnectionWebhookSecret.
+func (f *Fake) Webhook() (secret string, body []byte, headers map[string]string) {
+	body, headers = f.webhook(ConnectionWebhookSecret, false)
+	return ConnectionWebhookSecret, body, headers
+}
+
+// AppWebhook returns the app-wide delivery for the installation, signed with WebhookSecret.
+func (f *Fake) AppWebhook() (body []byte, headers map[string]string) {
+	return f.webhook(WebhookSecret, true)
 }
 
 func (f *Fake) locked(next http.Handler) http.Handler {
