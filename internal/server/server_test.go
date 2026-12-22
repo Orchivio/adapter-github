@@ -287,7 +287,7 @@ func TestStreamEventsValidatesAndMapsErrors(t *testing.T) {
 	}
 }
 
-func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte) (int64, []github.ReviewEvent, error) {
+func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte, _ []github.Installation) (int64, []github.ReviewEvent, error) {
 	f.called = true
 	var id int64 // org/repo webhooks carry no installation
 	if strings.Contains(string(body), "installation") {

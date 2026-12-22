@@ -46,8 +46,9 @@ type hookPayload struct {
 // WebhookEvents turns a verified App webhook into the ReviewEvents polling would emit for
 // it (same ids, same filters: open orchivio/ PR in the repo itself, not the App's own,
 // reviews only submitted with text) and returns the installation id it belongs to.
-// Other events and actions yield no events.
-func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int64, []ReviewEvent, error) {
+// Other events and actions yield no events. Org/repo webhooks carry no installation: for those
+// the installation covering the repo's owner is taken from installs (the connection's credentials).
+func (a *App) WebhookEvents(ctx context.Context, event string, body []byte, installs []Installation) (int64, []ReviewEvent, error) {
 	var p hookPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return 0, nil, fmt.Errorf("%w: webhook body is not JSON", ErrInvalidInput)
@@ -76,7 +77,14 @@ func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int
 		return id, nil, nil
 	}
 	if issueComment {
-		pr, err := a.webhookPull(ctx, id, repo, p.Issue.Number)
+		installation := id
+		if installation == 0 {
+			var err error
+			if installation, err = installationFor(installs, repo); err != nil {
+				return id, nil, err
+			}
+		}
+		pr, err := a.webhookPull(ctx, installation, repo, p.Issue.Number)
 		if err != nil {
 			return id, nil, err
 		}
@@ -86,6 +94,15 @@ func (a *App) WebhookEvents(ctx context.Context, event string, body []byte) (int
 		return id, nil, nil
 	}
 	return id, []ReviewEvent{b.event(prefix, cid, repo, *p.PullRequest, user, text, a.now())}, nil
+}
+
+// installationFor picks the installation owning repo for a webhook that names none.
+func installationFor(installs []Installation, repo string) (int64, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	if picked := pick(installs, owner); len(picked) > 0 {
+		return picked[0].ID, nil
+	}
+	return 0, fmt.Errorf("%w: webhook names no installation and no credential covers %q", ErrInvalidInput, repo)
 }
 
 // webhookPull reads the PR an issue_comment belongs to (its payload lacks the head branch)

@@ -30,7 +30,7 @@ type Host interface {
 	CompleteConnect(ctx context.Context, redirectURI string, query map[string]string) (github.Installation, error)
 	CheckAccess(ctx context.Context, installs []github.Installation, repos []string) ([]string, error)
 	StreamReviews(ctx context.Context, installs []github.Installation, repos []string, every <-chan time.Time, send func(github.ReviewEvent) error) error
-	WebhookEvents(ctx context.Context, event string, body []byte) (int64, []github.ReviewEvent, error)
+	WebhookEvents(ctx context.Context, event string, body []byte, installs []github.Installation) (int64, []github.ReviewEvent, error)
 }
 
 // Server implements pluginv1.CodeHostAdapterServer.
@@ -126,7 +126,14 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookR
 	if !github.ValidSignature(secret, req.GetHeaders()["x-hub-signature-256"], req.GetBody()) {
 		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
 	}
-	id, events, err := s.host.WebhookEvents(ctx, req.GetHeaders()["x-github-event"], req.GetBody())
+	var installs []github.Installation
+	if creds := webhookCredentials(req); req.GetSecret() != "" && len(creds) > 0 {
+		var err error // per-connection hooks have no installation in the payload: use the connection's credentials
+		if installs, err = installations(creds); err != nil {
+			return nil, err
+		}
+	}
+	id, events, err := s.host.WebhookEvents(ctx, req.GetHeaders()["x-github-event"], req.GetBody(), installs)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -138,6 +145,14 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookR
 		resp.Events = append(resp.Events, toEvent(e))
 	}
 	return resp, nil
+}
+
+func webhookCredentials(req *pluginv1.HandleWebhookRequest) []*pluginv1.Credential {
+	creds := req.GetCredentials()
+	if req.GetCredential() != nil {
+		creds = append([]*pluginv1.Credential{req.GetCredential()}, creds...)
+	}
+	return creds
 }
 
 func (s *Server) OpenPullRequest(ctx context.Context, req *pluginv1.OpenPullRequestRequest) (*pluginv1.PullRequest, error) {
