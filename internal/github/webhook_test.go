@@ -148,3 +148,12 @@ func TestGitHubWebhookNoInstallationNoCredential(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestGitHubWebhookForeignInstallationIgnoredOnConnectionPath(t *testing.T) {
+	app, stub := webhookAppStub(t) // only installation 77 can mint a token
+	body := []byte(`{"action":"created","installation":{"id":999},"repository":{"full_name":"acme/a"},"issue":{"number":5,"pull_request":{}},"comment":{"id":1,"body":"fix","user":` + alice + `}}`)
+	id, got, err := app.WebhookEvents(context.Background(), "issue_comment", body, []Installation{{ID: 77, Account: "acme"}})
+	if err != nil || id != 0 || len(got) != 1 || len(stub.mintBodies) != 1 {
+		t.Fatalf("id=%d got=%+v err=%v mints=%v", id, got, err, stub.mintBodies)
+	}
+}

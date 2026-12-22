@@ -62,7 +62,7 @@ func TestConformanceFakeSignsWebhook(t *testing.T) {
 	if appErr != nil || app.GetExternalId() == "" {
 		t.Fatalf("app-wide HandleWebhook = %v, %v", app, appErr)
 	}
-	resp, err := adapter.HandleWebhook(context.Background(), &pb.HandleWebhookRequest{Body: body, Headers: headers, Secret: secret})
+	resp, err := adapter.HandleWebhook(context.Background(), &pb.HandleWebhookRequest{Body: body, Headers: headers, Secret: secret, Credential: &pb.Credential{Data: fake.Credential()}})
 
 	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "rc:9001" {
 		t.Fatalf("HandleWebhook = %v, %v", resp, err)

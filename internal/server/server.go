@@ -127,9 +127,9 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookR
 		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
 	}
 	var installs []github.Installation
-	if creds := webhookCredentials(req); req.GetSecret() != "" && len(creds) > 0 {
-		var err error // per-connection hooks have no installation in the payload: use the connection's credentials
-		if installs, err = installations(creds); err != nil {
+	if req.GetSecret() != "" {
+		var err error // per-connection hooks: only the connection's own credentials name the installation
+		if installs, err = installations(webhookCredentials(req)); err != nil {
 			return nil, err
 		}
 	}

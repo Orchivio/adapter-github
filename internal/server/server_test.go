@@ -22,13 +22,14 @@ import (
 )
 
 type fakeHost struct {
-	err      error
-	installs []github.Installation
-	repos    []string
-	write    bool
-	called   bool
-	query    map[string]string
-	redirect string
+	err             error
+	installs        []github.Installation
+	repos           []string
+	write           bool
+	called          bool
+	webhookInstalls []github.Installation
+	query           map[string]string
+	redirect        string
 }
 
 func (f *fakeHost) InstallationToken(_ context.Context, installs []github.Installation, repos []string, write bool) (string, time.Time, error) {
@@ -287,8 +288,9 @@ func TestStreamEventsValidatesAndMapsErrors(t *testing.T) {
 	}
 }
 
-func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte, _ []github.Installation) (int64, []github.ReviewEvent, error) {
+func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte, installs []github.Installation) (int64, []github.ReviewEvent, error) {
 	f.called = true
+	f.webhookInstalls = installs
 	var id int64 // org/repo webhooks carry no installation
 	if strings.Contains(string(body), "installation") {
 		id = 77
@@ -331,13 +333,43 @@ func TestGitHubWebhookSignature(t *testing.T) {
 	}
 }
 
+func connCred(id int64, account string) *pluginv1.Credential {
+	return &pluginv1.Credential{Data: []byte(fmt.Sprintf(`{"installationId":%d,"account":%q}`, id, account))}
+}
+
 func TestHandleWebhookConnectionSecret(t *testing.T) {
 	body := []byte(`{"repository":{"full_name":"acme/x"}}`)
-	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body,
+	f := &fakeHost{}
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body, Credential: connCred(5, "acme"), Credentials: []*pluginv1.Credential{connCred(6, "other")},
 		Headers: map[string]string{"x-github-event": "pull_request_review_comment", "x-hub-signature-256": hubSign("connsec", body)}}
-	resp, err := New(&fakeHost{}, "").HandleWebhook(context.Background(), req)
+	resp, err := New(f, "").HandleWebhook(context.Background(), req)
 	if err != nil || resp.GetExternalId() != "" || len(resp.GetEvents()) != 1 {
 		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	want := []github.Installation{{ID: 5, Account: "acme"}, {ID: 6, Account: "other"}}
+	if !slices.Equal(f.webhookInstalls, want) {
+		t.Fatalf("host installs = %v, want %v", f.webhookInstalls, want)
+	}
+}
+
+func TestHandleWebhookConnectionSecretWithoutCredentialFails(t *testing.T) {
+	body := []byte(`{}`)
+	f := &fakeHost{}
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body, Headers: map[string]string{"x-hub-signature-256": hubSign("connsec", body)}}
+	_, err := New(f, "").HandleWebhook(context.Background(), req)
+	if status.Code(err) != codes.InvalidArgument || f.called {
+		t.Fatalf("err=%v called=%v", err, f.called)
+	}
+}
+
+func TestHandleWebhookAppWideGetsNoInstallations(t *testing.T) {
+	body := []byte(`{"installation":{"id":77}}`)
+	f := &fakeHost{}
+	s := New(f, "")
+	s.WebhookSecret = "whsec"
+	req := &pluginv1.HandleWebhookRequest{Credential: connCred(5, "acme"), Body: body, Headers: map[string]string{"x-hub-signature-256": hubSign("whsec", body)}}
+	if _, err := s.HandleWebhook(context.Background(), req); err != nil || f.webhookInstalls != nil {
+		t.Fatalf("err=%v installs=%v", err, f.webhookInstalls)
 	}
 }
 

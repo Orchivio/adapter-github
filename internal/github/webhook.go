@@ -48,12 +48,17 @@ type hookPayload struct {
 // reviews only submitted with text) and returns the installation id it belongs to.
 // Other events and actions yield no events. Org/repo webhooks carry no installation: for those
 // the installation covering the repo's owner is taken from installs (the connection's credentials).
+// A non-empty installs marks the per-connection path, where the payload's installation id is ignored.
 func (a *App) WebhookEvents(ctx context.Context, event string, body []byte, installs []Installation) (int64, []ReviewEvent, error) {
 	var p hookPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return 0, nil, fmt.Errorf("%w: webhook body is not JSON", ErrInvalidInput)
 	}
 	id, repo := p.Installation.ID, p.Repository.FullName
+	connection := len(installs) > 0 // per-connection path: the payload's installation id is attacker-controlled, never trusted
+	if connection {
+		id = 0
+	}
 	var prefix string
 	var cid int64
 	var user ghUser
@@ -78,7 +83,7 @@ func (a *App) WebhookEvents(ctx context.Context, event string, body []byte, inst
 	}
 	if issueComment {
 		installation := id
-		if installation == 0 {
+		if connection || id == 0 {
 			var err error
 			if installation, err = installationFor(installs, repo); err != nil {
 				return id, nil, err

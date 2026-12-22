@@ -93,7 +93,7 @@ func (f *Fake) webhook(secret string, withInstallation bool) (body []byte, heade
 	return body, map[string]string{"x-github-event": event, "x-hub-signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
 }
 
-// Webhook returns a per-connection issue_comment webhook (no installation field), signed with ConnectionWebhookSecret.
+// Webhook returns a per-connection pull_request_review_comment webhook (no installation field), signed with ConnectionWebhookSecret.
 func (f *Fake) Webhook() (secret string, body []byte, headers map[string]string) {
 	body, headers = f.webhook(ConnectionWebhookSecret, false)
 	return ConnectionWebhookSecret, body, headers
