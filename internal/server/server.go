@@ -30,6 +30,7 @@ type Host interface {
 	CompleteConnect(ctx context.Context, redirectURI string, query map[string]string) (github.Installation, error)
 	CheckAccess(ctx context.Context, installs []github.Installation, repos []string) ([]string, error)
 	StreamReviews(ctx context.Context, installs []github.Installation, repos []string, every <-chan time.Time, send func(github.ReviewEvent) error) error
+	WebhookEvents(ctx context.Context, event string, body []byte, installs []github.Installation) (int64, []github.ReviewEvent, error)
 }
 
 // Server implements pluginv1.CodeHostAdapterServer.
@@ -39,6 +40,8 @@ type Server struct {
 	cloneBase string
 	// PollInterval spaces the GitHub polls of each event stream.
 	PollInterval time.Duration
+	// WebhookSecret verifies App webhooks; empty disables HandleWebhook.
+	WebhookSecret string
 }
 
 // New builds a Server; cloneBase is e.g. "https://github.com".
@@ -47,7 +50,7 @@ func New(host Host, cloneBase string) *Server {
 }
 
 func (s *Server) GetCapabilities(context.Context, *pluginv1.GetCapabilitiesRequest) (*pluginv1.Capabilities, error) {
-	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "github", SupportsReviewEvents: true}, nil
+	return &pluginv1.Capabilities{ContractVersion: "plugin.v1", AdapterName: "github", SupportsReviewEvents: true, SupportsConnectionWebhooks: true, SupportsAppWebhooks: s.WebhookSecret != ""}, nil
 }
 
 func (s *Server) IssueRepoCredentials(ctx context.Context, req *pluginv1.IssueRepoCredentialsRequest) (*pluginv1.RepoCredentials, error) {
@@ -82,19 +85,74 @@ func (s *Server) StreamEvents(req *pluginv1.StreamCodeHostEventsRequest, stream 
 	if err != nil {
 		return err
 	}
-	ticker := time.NewTicker(s.PollInterval)
+	ticker := time.NewTicker(s.pollInterval(req))
 	defer ticker.Stop()
 	ctx := stream.Context()
 	err = s.host.StreamReviews(ctx, installs, req.GetRepos(), ticker.C, func(e github.ReviewEvent) error {
-		return stream.Send(&pluginv1.CodeHostEvent{
-			ExternalId: e.ID, Kind: pluginv1.CodeHostEvent_REVIEW_COMMENTED, Repo: e.Repo, Branch: e.Branch, PrUrl: e.PRURL,
-			Actor: &pluginv1.Actor{Id: strconv.FormatInt(e.ActorID, 10), Username: e.Login}, Body: e.Body, MentionsBot: e.MentionsBot,
-		})
+		return stream.Send(toEvent(e))
 	})
 	if err == nil || ctx.Err() != nil {
 		return nil
 	}
 	return toStatus(err)
+}
+
+// pollInterval lets the orchestrator slow polling down while webhooks arrive.
+func (s *Server) pollInterval(req *pluginv1.StreamCodeHostEventsRequest) time.Duration {
+	if n := req.GetPollIntervalSeconds(); n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return s.PollInterval
+}
+
+func toEvent(e github.ReviewEvent) *pluginv1.CodeHostEvent {
+	return &pluginv1.CodeHostEvent{
+		ExternalId: e.ID, Kind: pluginv1.CodeHostEvent_REVIEW_COMMENTED, Repo: e.Repo, Branch: e.Branch, PrUrl: e.PRURL,
+		Actor: &pluginv1.Actor{Id: strconv.FormatInt(e.ActorID, 10), Username: e.Login}, Body: e.Body, MentionsBot: e.MentionsBot,
+	}
+}
+
+// HandleWebhook verifies a webhook with the request's per-connection secret, or else the
+// App's secret, and returns its events. App-wide deliveries carry the installation id as
+// external_id for the orchestrator to map to the connection; org/repo webhooks have none.
+func (s *Server) HandleWebhook(ctx context.Context, req *pluginv1.HandleWebhookRequest) (*pluginv1.CodeHostWebhookResponse, error) {
+	secret := req.GetSecret()
+	if secret == "" {
+		secret = s.WebhookSecret
+	}
+	if secret == "" {
+		return nil, status.Error(codes.FailedPrecondition, "webhooks not configured (GITHUB_WEBHOOK_SECRET_REF unset)")
+	}
+	if !github.ValidSignature(secret, req.GetHeaders()["x-hub-signature-256"], req.GetBody()) {
+		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
+	}
+	var installs []github.Installation
+	if req.GetSecret() != "" {
+		var err error // per-connection hooks: only the connection's own credentials name the installation
+		if installs, err = installations(webhookCredentials(req)); err != nil {
+			return nil, err
+		}
+	}
+	id, events, err := s.host.WebhookEvents(ctx, req.GetHeaders()["x-github-event"], req.GetBody(), installs)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	resp := &pluginv1.CodeHostWebhookResponse{}
+	if id > 0 {
+		resp.ExternalId = strconv.FormatInt(id, 10)
+	}
+	for _, e := range events {
+		resp.Events = append(resp.Events, toEvent(e))
+	}
+	return resp, nil
+}
+
+func webhookCredentials(req *pluginv1.HandleWebhookRequest) []*pluginv1.Credential {
+	creds := req.GetCredentials()
+	if req.GetCredential() != nil {
+		creds = append([]*pluginv1.Credential{req.GetCredential()}, creds...)
+	}
+	return creds
 }
 
 func (s *Server) OpenPullRequest(ctx context.Context, req *pluginv1.OpenPullRequestRequest) (*pluginv1.PullRequest, error) {

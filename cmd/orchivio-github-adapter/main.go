@@ -81,13 +81,18 @@ func run(log *slog.Logger) error {
 	g := grpc.NewServer()
 	srv := server.New(app, defaultCloneB)
 	srv.PollInterval = interval
+	if ref := os.Getenv("GITHUB_WEBHOOK_SECRET_REF"); ref != "" {
+		if srv.WebhookSecret, err = (secretref.Env{Lookup: os.LookupEnv}).Resolve(ref); err != nil {
+			return fmt.Errorf("resolve GITHUB_WEBHOOK_SECRET_REF: %w", err)
+		}
+	}
 	pluginv1.RegisterCodeHostAdapterServer(g, srv)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errs := make(chan error, 1)
 	go func() { errs <- g.Serve(lis) }()
-	log.Info("github adapter listening", "addr", lis.Addr().String())
+	log.Info("github adapter listening", "addr", lis.Addr().String(), "webhooks", srv.WebhookSecret != "")
 	select {
 	case err := <-errs:
 		return err

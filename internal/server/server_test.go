@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -19,13 +22,14 @@ import (
 )
 
 type fakeHost struct {
-	err      error
-	installs []github.Installation
-	repos    []string
-	write    bool
-	called   bool
-	query    map[string]string
-	redirect string
+	err             error
+	installs        []github.Installation
+	repos           []string
+	write           bool
+	called          bool
+	webhookInstalls []github.Installation
+	query           map[string]string
+	redirect        string
 }
 
 func (f *fakeHost) InstallationToken(_ context.Context, installs []github.Installation, repos []string, write bool) (string, time.Time, error) {
@@ -213,7 +217,7 @@ func TestCheckAccessWithoutCredentialsDeniesAll(t *testing.T) {
 
 func TestGetCapabilities(t *testing.T) {
 	c, _ := New(&fakeHost{}, "").GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
-	if c.ContractVersion != "plugin.v1" || c.AdapterName != "github" || !c.SupportsReviewEvents || c.SupportsThreads || c.SupportsWebhooks {
+	if c.ContractVersion != "plugin.v1" || c.AdapterName != "github" || !c.SupportsReviewEvents || c.SupportsThreads || !c.SupportsConnectionWebhooks || c.SupportsAppWebhooks {
 		t.Fatalf("%+v", c)
 	}
 }
@@ -281,5 +285,111 @@ func TestStreamEventsValidatesAndMapsErrors(t *testing.T) {
 	err = New(&fakeHost{err: fmt.Errorf("x: %w", github.ErrInvalidInput)}, "").StreamEvents(&pluginv1.StreamCodeHostEventsRequest{Repos: []string{"bad"}, Credentials: acmeCreds}, st)
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("bad repo: %v", err)
+	}
+}
+
+func (f *fakeHost) WebhookEvents(_ context.Context, event string, body []byte, installs []github.Installation) (int64, []github.ReviewEvent, error) {
+	f.called = true
+	f.webhookInstalls = installs
+	var id int64 // org/repo webhooks carry no installation
+	if strings.Contains(string(body), "installation") {
+		id = 77
+	}
+	return id, []github.ReviewEvent{{ID: "rc:2", Repo: "acme/a", Branch: "orchivio/x", PRURL: "https://github.com/acme/a/pull/5", ActorID: 11, Login: "alice", Body: "hi"}}, f.err
+}
+
+func hubSign(secret string, body []byte) string {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write(body)
+	return "sha256=" + hex.EncodeToString(m.Sum(nil))
+}
+
+func TestGitHubWebhookSignature(t *testing.T) {
+	body := []byte(`{"installation":{"id":77}}`)
+	req := func(sig string) *pluginv1.HandleWebhookRequest {
+		return &pluginv1.HandleWebhookRequest{Body: body, Headers: map[string]string{"x-github-event": "pull_request_review_comment", "x-hub-signature-256": sig}}
+	}
+	f := &fakeHost{}
+	s := New(f, "")
+	s.WebhookSecret = "whsec"
+	resp, err := s.HandleWebhook(context.Background(), req(hubSign("whsec", body)))
+	if err != nil || resp.GetExternalId() != "77" || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "rc:2" {
+		t.Fatalf("valid: %v %v", resp, err)
+	}
+	for _, sig := range []string{"", "sha256=zz", hubSign("other", body), strings.TrimPrefix(hubSign("whsec", body), "sha256=")} {
+		f.called = false
+		_, err := s.HandleWebhook(context.Background(), req(sig))
+		if status.Code(err) != codes.Unauthenticated || strings.Contains(err.Error(), "whsec") || f.called {
+			t.Errorf("sig %q: err=%v called=%v", sig, err, f.called)
+		}
+	}
+	caps, _ := s.GetCapabilities(context.Background(), &pluginv1.GetCapabilitiesRequest{})
+	if !caps.GetSupportsAppWebhooks() {
+		t.Fatal("caps without webhooks despite secret")
+	}
+	_, err = New(f, "").HandleWebhook(context.Background(), req(hubSign("", body)))
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("no secret: %v", err)
+	}
+}
+
+func connCred(id int64, account string) *pluginv1.Credential {
+	return &pluginv1.Credential{Data: []byte(fmt.Sprintf(`{"installationId":%d,"account":%q}`, id, account))}
+}
+
+func TestHandleWebhookConnectionSecret(t *testing.T) {
+	body := []byte(`{"repository":{"full_name":"acme/x"}}`)
+	f := &fakeHost{}
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body, Credential: connCred(5, "acme"), Credentials: []*pluginv1.Credential{connCred(6, "other")},
+		Headers: map[string]string{"x-github-event": "pull_request_review_comment", "x-hub-signature-256": hubSign("connsec", body)}}
+	resp, err := New(f, "").HandleWebhook(context.Background(), req)
+	if err != nil || resp.GetExternalId() != "" || len(resp.GetEvents()) != 1 {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+	want := []github.Installation{{ID: 5, Account: "acme"}, {ID: 6, Account: "other"}}
+	if !slices.Equal(f.webhookInstalls, want) {
+		t.Fatalf("host installs = %v, want %v", f.webhookInstalls, want)
+	}
+}
+
+func TestHandleWebhookConnectionSecretWithoutCredentialFails(t *testing.T) {
+	body := []byte(`{}`)
+	f := &fakeHost{}
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body, Headers: map[string]string{"x-hub-signature-256": hubSign("connsec", body)}}
+	_, err := New(f, "").HandleWebhook(context.Background(), req)
+	if status.Code(err) != codes.InvalidArgument || f.called {
+		t.Fatalf("err=%v called=%v", err, f.called)
+	}
+}
+
+func TestHandleWebhookAppWideGetsNoInstallations(t *testing.T) {
+	body := []byte(`{"installation":{"id":77}}`)
+	f := &fakeHost{}
+	s := New(f, "")
+	s.WebhookSecret = "whsec"
+	req := &pluginv1.HandleWebhookRequest{Credential: connCred(5, "acme"), Body: body, Headers: map[string]string{"x-hub-signature-256": hubSign("whsec", body)}}
+	if _, err := s.HandleWebhook(context.Background(), req); err != nil || f.webhookInstalls != nil {
+		t.Fatalf("err=%v installs=%v", err, f.webhookInstalls)
+	}
+}
+
+func TestHandleWebhookConnectionSecretWrong(t *testing.T) {
+	body := []byte(`{}`)
+	s := New(&fakeHost{}, "")
+	s.WebhookSecret = "whsec"
+	req := &pluginv1.HandleWebhookRequest{Secret: "connsec", Body: body,
+		Headers: map[string]string{"x-hub-signature-256": hubSign("whsec", body)}}
+	if _, err := s.HandleWebhook(context.Background(), req); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPollIntervalOverride(t *testing.T) {
+	s := New(&fakeHost{}, "")
+	if got := s.pollInterval(&pluginv1.StreamCodeHostEventsRequest{PollIntervalSeconds: 300}); got != 300*time.Second {
+		t.Fatalf("override = %v", got)
+	}
+	if got := s.pollInterval(&pluginv1.StreamCodeHostEventsRequest{}); got != DefaultPollInterval {
+		t.Fatalf("default = %v", got)
 	}
 }
